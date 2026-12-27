@@ -22,7 +22,7 @@
       "user": "${AP_USER}",
       "password": "${AP_PASSWORD}",
 
-      "//guard": "Bands and SSIDs named here are refused by every write capability, before the driver is called. Use it for a band that is carrying something you must not interrupt.",
+      "//guard": "Bands and SSIDs named here are refused by every write capability, before anything is written. Use it for a band that is carrying something you must not interrupt.",
       "guard": {
         "bands": [],
         "ssids": []

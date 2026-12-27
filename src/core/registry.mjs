@@ -9,7 +9,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { fail, ArgusError } from './errors.mjs'
 import { redact } from './redact.mjs'
-import { requireConfig } from './driver.mjs'
+import { requireConfig, KINDS } from './driver.mjs'
 
 const BUILTIN_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'drivers')
 
@@ -46,6 +46,7 @@ export class Registry {
       const instance = driver.create(device, { policy: config.policy, site: config.site })
       const caps = new Map()
       for (const cap of instance.capabilities ?? []) {
+        if (!KINDS.includes(cap.kind)) fail('DRIVER_UNKNOWN', `capability "${cap.name}" has kind "${cap.kind}", expected one of ${KINDS.join(', ')}`, { device: device.id })
         if (cap.kind === 'restart' && !config.policy.allowRestart) continue
         caps.set(cap.name, cap)
       }
@@ -96,16 +97,44 @@ export class Registry {
     return { entry, cap }
   }
 
-  /** A guarded band or SSID refuses before the driver is ever called. */
-  #checkGuard(device, cap, args) {
-    if (!cap.guardTarget) return
-    const target = cap.guardTarget(args) ?? {}
-    const band = target.band && device.guard.bands.includes(String(target.band))
-    const ssid = target.ssid && device.guard.ssids.includes(String(target.ssid))
-    if (band || ssid) {
-      fail('GUARDED', `${device.id}: ${band ? `band "${target.band}"` : `SSID "${target.ssid}"`} is guarded in this config and will not be written`,
-        { device: device.id, guard: device.guard })
-    }
+  /**
+   * Compares the guard with the networks a write will change, before anything is written. The driver
+   * reads those from the device, because the arguments alone do not name them. Whatever cannot be
+   * told counts as guarded: a refused write costs a minute, a wrong one can cost the connection.
+   */
+  async #checkGuard({ device, driver }, cap, args) {
+    const bands = (device.guard?.bands ?? []).map(String)
+    const ssids = (device.guard?.ssids ?? []).map(String)
+    if (!bands.length && !ssids.length) return
+    const refuse = (why) => fail('GUARDED', `${device.id}: ${why}`, { device: device.id, guard: device.guard })
+    const unsure = (why) => refuse(`${why}. This device has a guard, so nothing was written`)
+
+    if (!cap.touches) unsure(`${cap.name} does not say which networks it changes`)
+    let touched
+    try { touched = await cap.touches(args) }
+    catch (e) { unsure(`cannot read which networks ${cap.name} would change (${e.message})`) }
+    if (!Array.isArray(touched)) unsure(`${cap.name} does not say which networks it changes`)
+    if (!touched.length) return
+
+    const rows = (key) => touched.filter((t) => t && typeof t === 'object' && key in t)
+    const changed = (key) => rows(key).filter((t) => !t.stays)
+    const told = (v) => (typeof v === 'string' && v !== '') || typeof v === 'number'
+    const shown = (key, name) => rows(key).some((t) => String(t[key]) === name)
+
+    const band = bands.find((b) => changed('band').some((t) => String(t.band) === b))
+    if (band !== undefined) refuse(`band "${band}" is guarded in this config and will not be written`)
+    const ssid = ssids.find((n) => changed('ssid').some((t) => String(t.ssid) === n))
+    if (ssid !== undefined) refuse(`SSID "${ssid}" is guarded in this config and will not be written`)
+    if (bands.length && changed('band').some((t) => !told(t.band))) unsure('the device does not say which band one of these networks is on')
+    if (ssids.length && changed('ssid').some((t) => !told(t.ssid))) unsure('the device does not say what one of these networks is called')
+    // A guarded name that is nowhere on the device protects nothing: a typing mistake, a network this
+    // driver cannot see, half an answer. Nobody can tell which, so it stops the write as well.
+    const strange = bands.find((b) => !driver.bands.includes(b))
+    if (strange !== undefined) unsure(`the guard names band "${strange}", which this driver does not know (${driver.bands.join(', ') || 'it has none'})`)
+    const lostBand = bands.find((b) => !shown('band', b))
+    if (lostBand !== undefined) unsure(`the guard names band "${lostBand}", which the device does not show`)
+    const lost = ssids.find((n) => !shown('ssid', n))
+    if (lost !== undefined) unsure(`the guard names SSID "${lost}", which the device does not show`)
   }
 
   async invoke(ref, args = {}, { confirm = false } = {}) {
@@ -125,7 +154,7 @@ export class Registry {
     if (mutating && this.config.policy.confirmWrites && confirm !== true) {
       fail('CONFIRM_REQUIRED', `${ref} changes device state — re-issue with confirm: true`, { ref, kind: cap.kind })
     }
-    if (mutating) this.#checkGuard(device, cap, input)
+    if (mutating) await this.#checkGuard(entry, cap, input)
 
     const started = Date.now()
     try {

@@ -26,7 +26,7 @@ const toolName = (deviceId, capName) => `${deviceId}_${capName}`.replace(/[^a-zA
 const KIND_NOTE = {
   read: 'Read-only.',
   diagnose: 'Read-only probe; may take a few seconds.',
-  write: 'CHANGES DEVICE STATE. Runs as a dry run by default; pass confirm: true and dryRun: false to apply.',
+  write: 'CHANGES DEVICE STATE. Needs confirm: true. With it most writes still only report a plan until you pass dryRun: false as well.',
   restart: 'RESTARTS THE DEVICE. Requires confirm: true.',
 }
 

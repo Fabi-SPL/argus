@@ -180,7 +180,7 @@ export default defineDriver({
           title: 'Find which /data pages this firmware answers',
           kind: 'diagnose',
           input: z.object({
-            pages: z.array(z.string()).default(CANDIDATE_PAGES).describe('Candidate page names to probe.'),
+            pages: z.array(z.string().regex(/^[A-Za-z0-9_]+$/)).default(CANDIDATE_PAGES).describe('Candidate page names to probe.'),
           }),
           async run({ pages }) {
             await session(s)

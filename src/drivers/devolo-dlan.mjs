@@ -96,13 +96,15 @@ function describeEncryption(e) {
   return `${wpa || 'WEP'}${auth ? `-${auth.toUpperCase()}` : ''}${ciphers ? ` (${ciphers})` : ''}`
 }
 
-/** The only trustworthy view of what is on air right now. */
-async function liveRadios(u) {
+/** The only trustworthy view of what is on air right now. With `strict` a refused answer is an error. */
+async function liveRadios(u, { strict = false } = {}) {
   const devices = await u.call('iwinfo', 'devices').catch(() => ({ ok: false }))
+  if (strict && !devices.ok) throw new Error('it does not list its interfaces')
   const names = devices.ok ? (devices.data?.devices ?? []) : ['ath0', 'ath1']
   const out = []
   for (const dev of names) {
     const info = await u.call('iwinfo', 'info', { device: dev }).catch(() => ({ ok: false }))
+    if (strict && !info.ok) throw new Error(`it says nothing about ${dev}`)
     if (!info.ok) continue
     const clients = await u.call('iwinfo', 'assoclist', { device: dev }).catch(() => ({ ok: false }))
     out.push({
@@ -126,6 +128,82 @@ async function wirelessSections(u) {
 }
 
 const isGuest = (s) => s.dvl_guest === '1' || GUEST.test(s.ssid ?? '')
+const bandOf = ({ hwmode = '' }) => (/^auto/.test(hwmode) ? null : /a/.test(hwmode) ? '5' : /[bg]/.test(hwmode) ? '2.4' : null)
+const isOff = (s) => !['0', '', undefined].includes(s.disabled)
+
+// Each write is planned here, once, for the guard check and for the write itself. Both read the device
+// on their own, so a device that answers differently the second time is still written to. One row:
+// section name, values to set, line for the caller.
+const plans = {
+  rename(sections, ssid) {
+    const plan = []
+    for (const [name, sec] of sections) {
+      // a saved disabled=1 on the radio is what took the flat offline once — force it back
+      if (sec['.type'] === 'wifi-device') {
+        if (sec.disabled !== '0') plan.push([name, { disabled: '0' }, `radio ${sec.hwmode ?? ''} → keep ON`])
+        continue
+      }
+      if (sec['.type'] !== 'wifi-iface' || isGuest(sec)) continue
+      if (sec.ssid !== ssid) plan.push([name, { ssid, disabled: '0' }, `"${sec.ssid}" → "${ssid}"${isOff(sec) ? ', and switched on' : ''}`])
+    }
+    return plan
+  },
+  rekey(sections, key, fp, notes = []) {
+    const plan = []
+    for (const [name, sec] of sections) {
+      if (sec['.type'] !== 'wifi-iface' || isGuest(sec)) continue
+      if (!/^psk/.test(sec.encryption ?? '')) {
+        notes.push(`${name} is "${sec.encryption ?? 'unset'}", not WPA-PSK — a key there changes nothing`)
+        continue
+      }
+      if (sec.key === key) { notes.push(`${name} already carries this passphrase`); continue }
+      plan.push([name, { key }, `"${sec.ssid}" → new passphrase (${key.length} chars, ${fp})`])
+    }
+    return plan
+  },
+  guest(sections, enabled) {
+    const want = enabled ? '0' : '1'
+    return sections
+      .filter(([, s]) => s['.type'] === 'wifi-iface' && isGuest(s))
+      .filter(([, s]) => (s.disabled ?? '0') !== want)
+      .map(([name, s]) => [name, { disabled: want }, `guest "${s.ssid}" → ${enabled ? 'ON' : 'OFF'}`])
+  },
+  enable(sections) {
+    return sections
+      .filter(([, s]) => (s['.type'] === 'wifi-device' || s['.type'] === 'wifi-iface') && !isGuest(s))
+      .filter(([, s]) => (s.disabled ?? '0') !== '0')
+      .map(([name, s]) => [name, { disabled: '0' }, `${s['.type']} ${s.ssid ?? s.hwmode ?? ''} → ON`])
+  },
+}
+
+/**
+ * What a plan changes, for the guard. Every wireless commit takes all radios down for some seconds, so
+ * each band counts in every write. A radio that is switched on brings its networks on air, so they
+ * count too. A network that is on air but in no saved section means the two have drifted apart again,
+ * and nobody can say which section it is: it counts as well.
+ */
+async function touchedBy(u, planOf) {
+  const sections = await wirelessSections(u)
+  const radios = sections.filter(([, s]) => s['.type'] === 'wifi-device')
+  if (!radios.length) throw new Error('it lists no radio')
+  const plan = new Map(planOf(sections))
+  const woken = radios.filter(([name, s]) => isOff(s) && plan.get(name)?.disabled === '0').map(([name]) => name)
+  const comesOn = (s) => woken.length > 0 && !isOff(s) && (!s.device || woken.includes(s.device))
+
+  const out = radios.map(([, s]) => ({ band: bandOf(s) }))
+  const names = new Set()
+  for (const [name, s] of sections) {
+    if (s['.type'] !== 'wifi-iface') continue
+    names.add(s.ssid)
+    out.push(plan.has(name) || comesOn(s) ? { ssid: s.ssid } : { ssid: s.ssid, stays: true })
+    if (plan.get(name)?.ssid) out.push({ ssid: plan.get(name).ssid })
+  }
+  for (const r of await liveRadios(u, { strict: true })) {
+    if (!r.ssid && !r.channel) continue   // neither a name nor a channel: this one is not on air
+    if (!r.ssid || !names.has(r.ssid)) out.push({ ssid: r.ssid })
+  }
+  return out
+}
 
 export default defineDriver({
   type: 'devolo-dlan',
@@ -133,9 +211,16 @@ export default defineDriver({
   vendor: 'devolo',
   requires: ['host', 'password'],
   optional: ['username'],
+  bands: ['2.4', '5'],
 
   create(device) {
     const u = new Ubus({ host: device.host, password: device.password, username: device.username ?? 'root' })
+    const requireKey = () => {
+      requireConfig(device, ['wifi_key'])
+      const key = device.wifi_key
+      if (key.length < 8 || key.length > 63) throw new Error(`wifi_key is ${key.length} characters — WPA2 accepts 8 to 63`)
+      return key
+    }
 
     return {
       async probe() {
@@ -221,19 +306,10 @@ export default defineDriver({
             ssid: z.string().min(1).max(32).describe('New network name.'),
             dryRun: z.boolean().default(true).describe('Report the plan without writing. Default true.'),
           }),
-          guardTarget: ({ ssid }) => ({ ssid }),
+          touches: async ({ ssid }) => [{ ssid }, ...await touchedBy(u, (s) => plans.rename(s, ssid))],
           async run({ ssid, dryRun }) {
             const before = await liveRadios(u)
-            const plan = []
-            for (const [name, sec] of await wirelessSections(u)) {
-              // a saved disabled=1 on the radio is what took the flat offline once — force it back
-              if (sec['.type'] === 'wifi-device') {
-                if (sec.disabled !== '0') plan.push([name, { disabled: '0' }, `radio ${sec.hwmode ?? ''} → keep ON`])
-                continue
-              }
-              if (sec['.type'] !== 'wifi-iface' || isGuest(sec)) continue
-              if (sec.ssid !== ssid) plan.push([name, { ssid, disabled: '0' }, `"${sec.ssid}" → "${ssid}"`])
-            }
+            const plan = plans.rename(await wirelessSections(u), ssid)
 
             if (dryRun) return { mode: 'dry run', before, plan: plan.map(([n, , label]) => `${n}  ${label}`) }
 
@@ -264,25 +340,13 @@ export default defineDriver({
           input: z.object({
             dryRun: z.boolean().default(true).describe('Report the plan without writing. Default true.'),
           }),
+          touches: () => touchedBy(u, (s) => plans.rekey(s, requireKey())),
           async run({ dryRun }) {
-            requireConfig(device, ['wifi_key'])
-            const key = device.wifi_key
-            if (key.length < 8 || key.length > 63) {
-              throw new Error(`wifi_key is ${key.length} characters — WPA2 accepts 8 to 63`)
-            }
+            const key = requireKey()
             const { fp } = fingerprint(key)
 
-            const plan = []
             const notes = []
-            for (const [name, sec] of await wirelessSections(u)) {
-              if (sec['.type'] !== 'wifi-iface' || isGuest(sec)) continue
-              if (!/^psk/.test(sec.encryption ?? '')) {
-                notes.push(`${name} is "${sec.encryption ?? 'unset'}", not WPA-PSK — a key there changes nothing`)
-                continue
-              }
-              if (sec.key === key) { notes.push(`${name} already carries this passphrase`); continue }
-              plan.push([name, { key }, `"${sec.ssid}" → new passphrase (${key.length} chars, ${fp})`])
-            }
+            const plan = plans.rekey(await wirelessSections(u), key, fp, notes)
 
             if (dryRun) {
               return { mode: 'dry run', newKey: { length: key.length, fingerprint: fp }, notes,
@@ -315,17 +379,14 @@ export default defineDriver({
             enabled: z.boolean(),
             dryRun: z.boolean().default(true),
           }),
+          touches: ({ enabled }) => touchedBy(u, (s) => plans.guest(s, enabled)),
           async run({ enabled, dryRun }) {
-            const want = enabled ? '0' : '1'
-            const plan = (await wirelessSections(u))
-              .filter(([, s]) => s['.type'] === 'wifi-iface' && isGuest(s))
-              .filter(([, s]) => (s.disabled ?? '0') !== want)
-              .map(([name, s]) => [name, `guest "${s.ssid}" → ${enabled ? 'ON' : 'OFF'}`])
+            const plan = plans.guest(await wirelessSections(u), enabled)
 
-            if (dryRun) return { mode: 'dry run', plan: plan.map(([n, l]) => `${n}  ${l}`) }
+            if (dryRun) return { mode: 'dry run', plan: plan.map(([n, , l]) => `${n}  ${l}`) }
 
-            for (const [name] of plan) {
-              const r = await u.uciSet('wireless', name, { disabled: want })
+            for (const [name, values] of plan) {
+              const r = await u.uciSet('wireless', name, values)
               if (!r.ok) throw new Error(`uci set ${name} failed (${r.code}) — nothing committed`)
             }
             const c = await u.uciCommit('wireless')
@@ -340,14 +401,15 @@ export default defineDriver({
           title: 'Force every radio back on',
           kind: 'write',
           input: z.object({ dryRun: z.boolean().default(true) }),
+          touches: () => touchedBy(u, plans.enable),
           async run({ dryRun }) {
-            const plan = (await wirelessSections(u))
-              .filter(([, s]) => (s['.type'] === 'wifi-device' || s['.type'] === 'wifi-iface') && !isGuest(s))
-              .filter(([, s]) => (s.disabled ?? '0') !== '0')
-              .map(([name, s]) => [name, `${s['.type']} ${s.ssid ?? s.hwmode ?? ''} → ON`])
+            const plan = plans.enable(await wirelessSections(u))
 
-            if (dryRun) return { mode: 'dry run', plan: plan.map(([n, l]) => `${n}  ${l}`) }
-            for (const [name] of plan) await u.uciSet('wireless', name, { disabled: '0' })
+            if (dryRun) return { mode: 'dry run', plan: plan.map(([n, , l]) => `${n}  ${l}`) }
+            for (const [name, values] of plan) {
+              const r = await u.uciSet('wireless', name, values)
+              if (!r.ok) throw new Error(`uci set ${name} failed (${r.code}) — nothing committed`)
+            }
             const c = await u.uciCommit('wireless')
             if (!c.ok) throw new Error(`commit failed (${c.code})`)
             await sleep(SETTLE_MS)

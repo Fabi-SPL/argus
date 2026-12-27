@@ -18,7 +18,8 @@
     "hub": "node bin/argus.mjs hub",
     "mcp": "node bin/argus-mcp.mjs",
     "doctor": "node bin/argus.mjs doctor",
-    "posture": "node bin/argus.mjs posture"
+    "posture": "node bin/argus.mjs posture",
+    "test": "node --test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
