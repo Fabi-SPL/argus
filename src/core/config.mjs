@@ -5,8 +5,9 @@
 //
 // A device entry may also carry a `guard`, which is the mechanism behind the one rule every home
 // network turns out to need: some radio must never be touched by automation. Here that is a headset's
-// dedicated band, but the shape is general — a guarded band or SSID makes every write capability
-// refuse before it reaches the driver.
+// dedicated band, but the shape is general — a write that would change a guarded band or SSID is
+// refused before anything is written. The driver reads the device first, to say which networks a
+// write would change.
 
 import fs from 'node:fs'
 import path from 'node:path'
