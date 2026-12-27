@@ -164,6 +164,7 @@ export default defineDriver({
           name: 'routes.approve',
           title: 'Approve a device as an exit node or subnet router',
           kind: 'write',
+          touches: () => [],   // no Wi-Fi network is involved
           input: z.object({
             deviceId: z.string(),
             routes: z.array(z.string()).describe('The full enabled-routes set. Include 0.0.0.0/0 and ::/0 to approve as an exit node.'),
@@ -217,6 +218,7 @@ export default defineDriver({
           name: 'local.exitnode.set',
           title: 'Route this machine through an exit node (or stop)',
           kind: 'write',
+          touches: () => [],   // no Wi-Fi network is involved
           input: z.object({
             node: z.string().nullable().describe('Exit node name or IP. Pass null to route directly again.'),
             allowLanAccess: z.boolean().default(true).describe('Keep the local network reachable while the tunnel is up.'),
@@ -240,6 +242,7 @@ export default defineDriver({
           name: 'ssh.exitnode.set',
           title: 'Change another machine\'s exit node over Tailscale SSH',
           kind: 'write',
+          touches: () => [],   // no Wi-Fi network is involved
           input: z.object({
             host: z.string().describe('Tailscale hostname or IP of the machine to change.'),
             node: z.string().nullable(),
@@ -260,8 +263,8 @@ export default defineDriver({
           title: 'Check whether a device exposes its :5252 web interface',
           kind: 'diagnose',
           input: z.object({
-            address: z.string().describe('Tailscale IP or hostname of the device.'),
-            port: z.number().default(5252),
+            address: z.string().regex(/^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])$/, 'a hostname or an IP address, nothing behind it').describe('Tailscale IP or hostname of the device.'),
+            port: z.number().int().min(1).max(65535).default(5252),
           }),
           async run({ address, port }) {
             const url = `http://${address}:${port}/api/data`

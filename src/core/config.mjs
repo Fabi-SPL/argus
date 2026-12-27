@@ -52,6 +52,25 @@ const DEFAULT_POLICY = {
   allowRestart: false,     // reboot/restart capabilities are hidden unless turned on
   hubBind: '127.0.0.1',
   hubPort: 4380,
+  hubHosts: [],            // further names the hub answers under, for a proxy in front of it
+}
+
+/** A misspelt guard would protect nothing and say nothing, so it stops the program at the start. */
+function readGuard(device) {
+  const wrong = (why) => fail('CONFIG_INVALID', `device "${device.id}": ${why}`, { device: device.id })
+  const typo = Object.keys(device).find((k) => k !== 'guard' && /^g(ua|au)rds?$/i.test(k))
+  if (typo) wrong(`"${typo}" is not read, the key is "guard"`)
+  const guard = device.guard ?? {}
+  if (typeof guard !== 'object' || Array.isArray(guard)) wrong('guard has to look like { "bands": [], "ssids": [] }')
+  const stray = Object.keys(guard).find((k) => !['bands', 'ssids'].includes(k) && !k.startsWith('//'))
+  if (stray) wrong(`guard.${stray} is not read, a guard has "bands" and "ssids"`)
+  const names = (key) => {
+    const list = guard[key] ?? []
+    const fine = (v) => (typeof v === 'string' && v !== '') || typeof v === 'number'
+    if (!Array.isArray(list) || !list.every(fine)) wrong(`guard.${key} has to be a list of names`)
+    return list.map(String)
+  }
+  return { bands: names('bands'), ssids: names('ssids') }
 }
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -101,13 +120,20 @@ export function loadConfig({ root, configFile, envFile } = {}) {
     if (!d.driver) fail('CONFIG_INVALID', `device "${d.id}" has no driver`)
     if (seen.has(d.id)) fail('CONFIG_INVALID', `duplicate device id "${d.id}"`)
     seen.add(d.id)
-    d.guard = { bands: [], ssids: [], ...(d.guard ?? {}) }
+    d.guard = readGuard(d)
   }
+
+  const policy = { ...DEFAULT_POLICY, ...(cfg.policy ?? {}) }
+  // null or 0 would switch the confirmation off without anybody having written "false"
+  for (const key of ['confirmWrites', 'allowRestart']) {
+    if (typeof policy[key] !== 'boolean') fail('CONFIG_INVALID', `policy.${key} has to be true or false`)
+  }
+  if (!Array.isArray(policy.hubHosts)) fail('CONFIG_INVALID', 'policy.hubHosts has to be a list of names')
 
   return {
     site: cfg.site ?? { name: 'home' },
     devices: cfg.devices,
-    policy: { ...DEFAULT_POLICY, ...(cfg.policy ?? {}) },
+    policy,
     paths: { config: cfgPath, env: envPath, root: dir },
   }
 }

@@ -74,6 +74,8 @@ try {
     case 'run': {
       const [ref, json] = rest
       if (!ref) throw new ArgusError('INPUT_INVALID', 'usage: argus run <device.capability> [json-args] [--confirm]')
+      const other = [...flags].find((f) => f !== '--confirm')
+      if (other) throw new ArgusError('INPUT_INVALID', `run does not know "${other}", only --confirm — a dry run is an argument: '{"dryRun":true}'`)
       const registry = await Registry.load(loadConfig())
       out(await registry.invoke(ref, json ? JSON.parse(json) : {}, { confirm: flags.has('--confirm') }))
       break

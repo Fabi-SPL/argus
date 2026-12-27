@@ -50,7 +50,7 @@ reads and writes them through a shared interface. Argus is an attempt at that mi
 | **One security verdict** | `argus posture` reads gateway, access points and VPN together and answers *am I exposed right now*, with the reasons. |
 | **Agent access** | 4 meta tools plus one MCP tool per capability, generated from the drivers. Adding a device to the config adds its tools. |
 | **A local web hub** | Device cards, live state, the posture panel, and a runner for any capability. Loopback-bound. |
-| **Guards that hold** | A band or SSID named in `guard` is refused by the core before the driver is called, no matter which face the call came from. |
+| **Guards that hold** | A band or SSID named in `guard` is refused by the core before anything is written, no matter which face the call came from. |
 
 ### Included drivers
 
@@ -123,11 +123,26 @@ out of the picture.
 
 There is always one radio you must not interrupt. A VR headset's dedicated band, a printer that will
 never be re-paired, an IoT SSID full of devices that choke on a rename. Name the band or the SSID in
-`guard` and every write capability refuses it in the core, before any driver runs:
+`guard` and every write capability refuses it in the core, before anything is written:
 
 ```
 GUARDED: ap: band "5g1" is guarded in this config and will not be written
 ```
+
+The core compares the guard with the networks a write would change, and reads those from the device
+first. "Rename every network" or "rotate the passphrase" names none of them, and is still refused when
+one of them is guarded. What the device does not tell counts as guarded.
+
+- A guarded name has to be on the device. When it is not, because of a typing mistake or because the
+  driver cannot see that network, every Wi-Fi write on the device is refused and the answer names it.
+- Bands are called `2.4`, `5g1` and `5g2` on the NETGEAR, `2.4` and `5` on the devolo.
+- The names of guest networks are not read on the NETGEAR. To protect one there, guard its band.
+- The devolo takes all its radios down for some seconds after every change. A guarded band there refuses
+  every write, a guarded SSID only the ones that change that network.
+- The NETGEAR's wireless form and `soap.send` can change every band at once. Either one is refused when any
+  of the router's bands or names is guarded.
+
+`node --test` runs all of this against made-up devices on your own machine.
 
 ---
 
@@ -138,9 +153,12 @@ GUARDED: ap: band "5g1" is guarded in this config and will not be written
 - **Secrets never come back out.** The core strips values under secret-shaped keys on every return
   path. Where a comparison is genuinely needed, *is the 5 GHz key the same as the 2.4 GHz key?*, it
   returns a sha256 fingerprint and a length instead of the value.
+- **Orders come from its own page only.** A page in another tab can reach `127.0.0.1` too, so the hub
+  refuses an order that another web page sends, and any request under a name it does not know. Names of
+  your own go into `policy.hubHosts`.
 - **Writes are confirmed twice.** `confirmWrites` makes every state-changing capability refuse
   without an explicit `confirm: true`, and most write capabilities additionally default to
-  `dryRun: true`, so the first call reports a plan.
+  `dryRun: true`, so the first confirmed call only reports a plan.
 - **Restarts are not registered at all** unless `policy.allowRestart` is on. A capability that does
   not exist cannot be called by mistake.
 
@@ -171,6 +189,14 @@ export default defineDriver({
           input: z.object({}),
           run: async () => ({ ssid: '…' }),
         }),
+        defineCapability({
+          name: 'wifi.rename',
+          kind: 'write',
+          input: z.object({ ssid: z.string() }),
+          // which networks change: the name they carry now, and the new one. The others with stays: true
+          touches: async ({ ssid }) => [{ ssid: await currentName() }, { ssid }, { ssid: await guestName(), stays: true }],
+          run: async ({ ssid }) => rename(ssid),
+        }),
       ],
     }
   },
@@ -181,7 +207,8 @@ Point a device at it with `"driver": "./drivers/my-router.mjs"` and it appears i
 and the MCP tool list at once. There is nothing else to register.
 
 `kind` is the entire permission model. The driver never decides what is risky. It says what a
-capability *is*, and the core decides what that costs.
+capability *is*, and the core decides what that costs. A write also says what it `touches`, and on a
+device with a `guard` a write that does not is refused.
 
 ---
 

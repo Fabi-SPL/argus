@@ -157,7 +157,9 @@ export class NetgearSoap {
       '5g2': 'Set5G1WLANWPAPSKByPassphrase',
     }[band]
     if (!method) throw new Error(`unknown band "${band}"`)
-    return this.call('wlan', method, `<NewSSID>${ssid}</NewSSID><NewWPAPassphrase>${passphrase}</NewWPAPassphrase>`)
+    // the name comes from the caller as plain text, the passphrase from the router's own answer as XML
+    const name = ssid.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c])
+    return this.call('wlan', method, `<NewSSID>${name}</NewSSID><NewWPAPassphrase>${passphrase}</NewWPAPassphrase>`)
       .then((r) => ({ ok: ok(r.body), code: code(r.body), status: r.status }))
   }
 

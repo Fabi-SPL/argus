@@ -52,6 +52,23 @@ function serveStatic(res, urlPath) {
   send(res, 200, fs.readFileSync(file), MIME[path.extname(file)] ?? 'application/octet-stream')
 }
 
+/**
+ * Any page open in the same browser can send a request to 127.0.0.1. So the hub answers only under its
+ * own names, and takes an order only from its own page or from a client that is no browser. A browser
+ * asks before it sends JSON to another origin, and the hub never says yes to that question.
+ */
+function stranger(req, policy) {
+  const host = String(req.headers.host ?? '').toLowerCase()
+  const name = host.replace(/:\d+$/, '')
+  const own = ['127.0.0.1', 'localhost', '[::1]', policy.hubBind, ...policy.hubHosts].map((n) => String(n).toLowerCase())
+  if (!own.includes(name)) return `the hub does not answer under the name "${name}" — if it is yours, add it to policy.hubHosts`
+  if (req.method === 'GET') return null
+  const { origin } = req.headers
+  if (origin !== undefined && origin.toLowerCase().replace(/^https?:\/\//, '') !== host) return 'an order from another web page is not taken'
+  if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) return 'an order has to be sent as application/json'
+  return null
+}
+
 export async function createHub(options = {}) {
   const config = loadConfig(options)
   const registry = await Registry.load(config)
@@ -59,6 +76,8 @@ export async function createHub(options = {}) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost')
     const route = `${req.method} ${url.pathname}`
+    const no = stranger(req, config.policy)
+    if (no) return send(res, 403, { error: 'NOT_ALLOWED', message: no })
 
     try {
       switch (route) {

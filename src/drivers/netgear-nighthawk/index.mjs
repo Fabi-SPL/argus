@@ -14,7 +14,16 @@ import { NetgearSoap } from './soap.mjs'
 import { NetgearWeb } from './web.mjs'
 import { readWlanState, withOverrides, diffFields, applyWlan, PAGE } from './wlan-form.mjs'
 
-const BAND = z.enum(['2.4', '5g1', '5g2'])
+const BANDS = ['2.4', '5g1', '5g2']
+const BAND = z.enum(BANDS)
+
+// The router writes a name as XML, the config as plain text. "Tom &amp; Jerry" has to match "Tom & Jerry".
+const NAMED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
+const plain = (xml) => xml.replace(/&(?:#x([0-9a-f]+)|#(\d+)|(amp|lt|gt|quot|apos));/gi, (_, hex, dec, name) => (
+  name ? NAMED[name.toLowerCase()] : String.fromCodePoint(hex ? parseInt(hex, 16) : Number(dec))))
+
+const SERVICE_NAME = z.string().regex(/^(\w+|urn:[\w:.-]+)$/).describe('Short name (deviceInfo, deviceConfig, wlan, lan, wan, parental) or a full urn.')
+const INNER = z.string().refine((s) => !/<\/?(M1|SOAP-ENV):/i.test(s), 'the body must stay inside its own method').default('').describe('Raw XML for the method body.')
 
 export default defineDriver({
   type: 'netgear-nighthawk',
@@ -22,6 +31,7 @@ export default defineDriver({
   vendor: 'NETGEAR',
   requires: ['host', 'password'],
   optional: ['user'],
+  bands: BANDS,
 
   create(device) {
     const cfg = { host: device.host, user: device.user ?? 'admin', password: device.password }
@@ -38,6 +48,11 @@ export default defineDriver({
       if (!l.ok) throw new Error(`web login refused — ${l.reason}`)
       return web
     }
+
+    /** Every band with the name it carries now, null where the router does not tell. `list` is what a write changes. */
+    const named = async (list) => (await (await soapSession()).bands()).map(({ band, ok, ssid }) => ({
+      band, ssid: ok && ssid ? plain(ssid) : null, ...(list.includes(band) ? {} : { stays: true }),
+    }))
 
     return {
       async probe() {
@@ -99,7 +114,7 @@ export default defineDriver({
             on: z.boolean(),
             dryRun: z.boolean().default(true),
           }),
-          guardTarget: ({ band }) => ({ band }),
+          touches: ({ band }) => named([band]),
           async run({ band, on, dryRun }) {
             const s = await soapSession()
             const before = await s.bands()
@@ -119,7 +134,7 @@ export default defineDriver({
             ssid: z.string().min(1).max(32),
             dryRun: z.boolean().default(true),
           }),
-          guardTarget: ({ band, ssid }) => ({ band, ssid }),
+          touches: async ({ band, ssid }) => [{ band, ssid }, ...await named([band])],
           async run({ band, ssid, dryRun }) {
             const s = await soapSession()
             const before = await s.bands()
@@ -167,6 +182,8 @@ export default defineDriver({
             overrides: z.record(z.string(), z.string()).default({}).describe('Field values to change. Empty object posts an exact no-op.'),
             dryRun: z.boolean().default(true),
           }),
+          // the form carries every band in one post, so all of them are written, whatever was changed
+          touches: async ({ overrides }) => [...await named(BANDS), ...Object.values(overrides).filter(Boolean).map((ssid) => ({ ssid }))],
           async run({ overrides, dryRun }) {
             const w = await webSession()
             const { ts, fields } = await readWlanState(w)
@@ -189,14 +206,32 @@ export default defineDriver({
 
         defineCapability({
           name: 'soap.probe',
-          title: 'Fire a SOAP action verbatim',
+          title: 'Fire a SOAP read verbatim',
           kind: 'diagnose',
           input: z.object({
-            service: z.string().describe('Short name (deviceInfo, deviceConfig, wlan, lan, wan, parental) or a full urn.'),
-            method: z.string(),
-            inner: z.string().default('').describe('Raw XML for the method body.'),
+            service: SERVICE_NAME,
+            method: z.string().regex(/^Get\w*$/, 'only Get methods run here, anything else goes through soap.send'),
+            inner: INNER,
           }),
           run: async ({ service, method, inner }) => (await soapSession()).probe(service, method, inner),
+        }),
+
+        defineCapability({
+          name: 'soap.send',
+          title: 'Fire any SOAP action verbatim',
+          kind: 'write',
+          input: z.object({
+            service: SERVICE_NAME,
+            method: z.string().regex(/^\w+$/),
+            inner: INNER,
+            dryRun: z.boolean().default(true),
+          }),
+          // nobody can say what a verbatim action changes, so it counts for every band
+          touches: () => named(BANDS),
+          async run({ service, method, inner, dryRun }) {
+            if (dryRun) return { mode: 'dry run', would: `${service}#${method}`, inner }
+            return { mode: 'attempted', ...await (await soapSession()).probe(service, method, inner) }
+          },
         }),
       ],
     }
